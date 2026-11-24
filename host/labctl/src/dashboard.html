@@ -36,6 +36,7 @@
   dt { color: var(--muted); } dd { margin: 0; font-family: var(--mono); overflow-wrap: anywhere; }
   .row { display: flex; gap: 10px; align-items: end; flex-wrap: wrap; }
   label { font-size: 12px; color: var(--muted); display: grid; gap: 4px; }
+  select { padding: 6px 8px; border: 1px solid var(--line); border-radius: 6px; background: var(--bg); color: var(--ink); font: inherit; }
   input { width: 96px; padding: 6px 8px; border: 1px solid var(--line); border-radius: 6px; background: var(--bg); color: var(--ink); font: inherit; }
   button { padding: 7px 16px; border-radius: 6px; border: 0; background: var(--ink); color: var(--panel); font: inherit; font-weight: 600; cursor: pointer; }
   button:disabled { opacity: .5; cursor: default; }
@@ -45,6 +46,8 @@
   th { color: var(--muted); font-weight: 500; }
   .verdict { margin-top: 12px; font-weight: 600; }
   .verdict.pass { color: var(--ok); } .verdict.fail { color: var(--bad); }
+  td.pass { color: var(--ok); font-weight: 600; } td.fail { color: var(--bad); font-weight: 600; } td.info { color: var(--muted); }
+  td.msg { text-align: left; font-size: 12px; color: var(--muted); max-width: 280px; }
   .warn { color: var(--warn); font-size: 13px; margin: 0 0 12px; }
   .log-head { display: flex; align-items: center; gap: 12px; }
   .log-head label { display: flex; align-items: center; gap: 6px; margin-left: auto; }
@@ -69,13 +72,23 @@
   </div>
 
   <section class="panel" style="margin-top:16px">
-    <h2>Trigger sync test</h2>
+    <h2>Time sync comparison</h2>
     <div class="row">
-      <label>Pulses <input id="pulses" type="number" min="1" max="1000" value="20"></label>
+      <label>Method
+        <select id="method">
+          <option value="all">All four (compare)</option>
+          <option value="wired">Wired trigger</option>
+          <option value="wifi_tsf">Wi-Fi TSF</option>
+          <option value="wifi_frame">Wi-Fi sync frames</option>
+          <option value="ble">BLE advertising</option>
+        </select>
+      </label>
+      <label>Events <input id="pulses" type="number" min="3" max="1000" value="20"></label>
       <label>Period (ms) <input id="period" type="number" min="10" value="100"></label>
-      <button id="run">Run sync test</button>
+      <button id="run">Run</button>
     </div>
-    <div id="sync-out"><p class="hint">TX drives GPIO5 → jumpered to TX GPIO4 and RX GPIO4 (shared GND). Pass when TX↔RX residual jitter ≤ 50 µs.</p></div>
+    <p class="hint" id="progress"></p>
+    <div id="sync-out"><p class="hint">Each method timestamps the same events on TX and RX with their own clocks. The table shows how closely the two timelines agree once crystal drift is fitted out. Wired needs jumpers TX GPIO5 → TX GPIO4 and RX GPIO4 plus shared GND. The wireless methods need no wiring.</p></div>
   </section>
 
   <section class="panel" style="margin-top:16px">
@@ -114,14 +127,20 @@ function card(b) {
 }
 
 function renderSync(r) {
-  if (!r) return;
-  const rows = (r.pairs || []).map(p => `<tr><td>${p.a}↔${p.b}</td><td>${p.edges}</td>
-    <td>${p.drift_ppm.toFixed(2)}</td><td>${p.jitter_us.toFixed(1)}</td><td>${p.raw_max_us.toFixed(1)}</td></tr>`).join('');
-  const edges = Object.entries(r.edges || {}).map(([b, n]) => `${b} ${n}/${r.pulses}`).join(' · ');
-  $('sync-out').innerHTML = `
-    ${rows ? `<table><thead><tr><th>Pair</th><th>Edges</th><th>Drift (ppm)</th><th>Jitter (µs)</th><th>Raw max (µs)</th></tr></thead><tbody>${rows}</tbody></table>` : ''}
-    <p class="hint">${r.pulses} pulses × ${r.period_ms} ms${edges ? ' · edges: ' + edges : ''}. Jitter is the residual after the drift fit.</p>
-    <p class="verdict ${r.pass ? 'pass' : 'fail'}">${esc(r.message)}</p>`;
+  if (!r || !r.results) return;
+  const f = (v, d = 1) => v == null ? '–' : v.toFixed(d);
+  const rows = r.results.map(m => {
+    const p = m.pair;
+    const cls = m.pass === true ? 'pass' : m.pass === false ? 'fail' : (m.ok ? 'info' : 'fail');
+    const verdict = m.pass === true ? 'PASS' : m.pass === false ? 'FAIL' : (m.ok ? 'measured' : 'failed');
+    return `<tr><td>${esc(m.variant)}</td><td>${m.matched}/${m.requested}</td>
+      <td>${f(p && p.drift_ppm, 2)}</td><td>${f(p && p.rms_us)}</td><td>${f(p && p.jitter_us)}</td>
+      <td>${esc(m.expected)}</td><td class="${cls}">${verdict}</td></tr>
+      <tr><td colspan="7" class="msg">${esc(m.message)}</td></tr>`;
+  }).join('');
+  $('sync-out').innerHTML = `<table><thead><tr><th>Method</th><th>Matched</th><th>Drift (ppm)</th>
+    <th>RMS (µs)</th><th>Max (µs)</th><th>Expected</th><th>Result</th></tr></thead><tbody>${rows}</tbody></table>
+    <p class="hint">${r.events} events × ${r.period_ms} ms. RMS is the typical alignment error; Max is the worst case after the drift fit. Only the wired method has a pass threshold (≤ 50 µs).</p>`;
 }
 
 async function refresh() {
@@ -131,6 +150,7 @@ async function refresh() {
     const w = [...s.warnings, ...s.unknown_ports.map(p => `${p}: waiting for Hello (flashed with --features host-link? another app holding the port?)`)];
     $('warnings').innerHTML = w.map(x => `<p class="warn">⚠ ${esc(x)}</p>`).join('');
     $('run').disabled = s.sync_running;
+    $('progress').textContent = s.sync_progress || '';
     if (s.last_sync && !window._shownSync) { renderSync(s.last_sync); window._shownSync = true; }
     $('conn').textContent = 'hub online';
   } catch { $('conn').textContent = 'hub offline'; }
@@ -138,10 +158,10 @@ async function refresh() {
 
 $('run').onclick = async () => {
   $('run').disabled = true;
-  $('sync-out').innerHTML = '<p class="hint">Running…</p>';
+  $('sync-out').innerHTML = '<p class="hint">Running… the wireless methods take a few seconds each to bring the radios up.</p>';
   try {
     const res = await fetch('/api/sync', { method: 'POST', headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ pulses: +$('pulses').value, period_ms: +$('period').value }) });
+      body: JSON.stringify({ method: $('method').value, events: +$('pulses').value, period_ms: +$('period').value }) });
     const ct = res.headers.get('content-type') || '';
     if (ct.includes('json')) renderSync(await res.json());
     else $('sync-out').innerHTML = `<p class="verdict fail">${esc(await res.text())}</p>`;
@@ -163,8 +183,8 @@ es.onmessage = (e) => {
   const ev = JSON.parse(e.data);
   const t = (ev.t / 1000).toFixed(3).padStart(9);
   if (ev.text) return addLine('l-text', `${t} ${ev.port.split('/').pop()}  ${ev.text}`);
-  if (ev.sync) return addLine('l-sync', `${t} sync: ${ev.sync.message}`);
-  if (ev.sync_started) return addLine('l-sync', `${t} sync test started (${ev.sync_started.pulses} × ${ev.sync_started.period_ms} ms)`);
+  if (ev.sync_progress) { $('progress').textContent = ev.sync_progress; return addLine('l-sync', `sync: ${ev.sync_progress}`); }
+  if (ev.sync) { renderSync(ev.sync); const last = ev.sync.results[ev.sync.results.length - 1]; return last && addLine('l-sync', `sync: ${last.variant}: ${last.message}`); }
   if (ev.error) return addLine('l-text', `${t} ${ev.src} #${ev.seq} undecodable: ${ev.error}`);
   if (ev.msg) {
     const [kind, body] = Object.entries(ev.msg)[0];

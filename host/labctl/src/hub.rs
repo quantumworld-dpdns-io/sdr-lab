@@ -1,16 +1,19 @@
 //! `labctl hub`: the Mac stands in for the controller board (host-link mode).
 //!
-//! The TX and RX ESP32-S3 boards connect over their native USB ports. This
-//! module runs the same `lab_core::ctrl::Controller` state machine the
-//! WROOM runs, routes its actions to the right serial port, and serves a
-//! dashboard + JSON API on localhost.
+//! The TX and RX ESP32-S3 boards connect over USB. Structure:
 //!
-//! Threads: one reader per serial port → one hub thread (owns all state) →
-//! snapshots/events → the HTTP server (tokio, axum).
+//! * **router** (one thread, owns all link state): assigns each serial port
+//!   to TX/RX from its Hello, runs `lab_core::ctrl::Controller` for liveness
+//!   and discovery, sends what it is asked to, and fans every peer frame out
+//!   to subscribers and the dashboard event stream;
+//! * **orchestrator** (per request, blocking): runs sync measurements —
+//!   prepare radios → run → collect → analyze — for each [`SyncMethod`];
+//! * **HTTP** (tokio/axum): dashboard, JSON API, server-sent events.
 
 use std::collections::BTreeMap;
 use std::convert::Infallible;
 use std::net::SocketAddr;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{mpsc, Arc, RwLock};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -24,7 +27,7 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use lab_core::ctrl::Controller;
 use lab_core::{Action, Port};
-use lab_proto::{Board, Cmd, CmdBody, Hello, Msg, Status};
+use lab_proto::{Board, Cmd, CmdBody, Hello, Msg, Status, SyncMethod};
 use serde::{Deserialize, Serialize};
 use tokio::sync::broadcast;
 use tokio_stream::wrappers::BroadcastStream;
@@ -35,10 +38,10 @@ use crate::sync::{self, PairReport};
 
 const DASHBOARD: &str = include_str!("dashboard.html");
 const TICK: Duration = Duration::from_millis(50);
-/// Pass threshold for TX↔RX residual jitter (M1 acceptance).
-pub const MAX_JITTER_US: f64 = 50.0;
+/// M1 acceptance: wired TX↔RX residual jitter.
+pub const WIRED_MAX_JITTER_US: f64 = 50.0;
 
-// ---------- state shared with the HTTP side ----------
+// ===================== shared state =====================
 
 #[derive(Debug, Clone, Serialize)]
 pub struct BoardView {
@@ -50,41 +53,57 @@ pub struct BoardView {
     pub last_seen_ms_ago: Option<u64>,
 }
 
+/// One method's outcome. `variant` distinguishes analyses of the same run
+/// (e.g. ESP-NOW frames timed in the callback vs. by the radio).
 #[derive(Debug, Clone, Serialize)]
-pub struct SyncResult {
+pub struct MethodResult {
+    pub method: SyncMethod,
+    pub variant: String,
     pub ok: bool,
-    pub pass: bool,
     pub message: String,
-    pub pulses: u16,
+    pub requested: u16,
+    pub matched: usize,
+    pub pair: Option<PairReport>,
+    /// Rough expectation for context, e.g. "1–5 µs".
+    pub expected: &'static str,
+    /// Only the wired method has a pass/fail criterion.
+    pub pass: Option<bool>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct SyncReport {
+    pub events: u16,
     pub period_ms: u16,
-    pub edges: BTreeMap<Board, usize>,
-    pub pairs: Vec<PairReport>,
-    pub max_jitter_us: f64,
+    pub results: Vec<MethodResult>,
 }
 
 #[derive(Debug, Clone, Default, Serialize)]
 pub struct Snapshot {
     pub boards: Vec<BoardView>,
-    /// Ports that have not identified themselves yet.
     pub unknown_ports: Vec<String>,
     pub sync_running: bool,
-    pub last_sync: Option<SyncResult>,
+    pub sync_progress: Option<String>,
+    pub last_sync: Option<SyncReport>,
     pub warnings: Vec<String>,
 }
 
-// Same reasoning as serial::Event: host-side, size is irrelevant.
+/// A decoded frame from a peer, as seen by subscribers.
+#[derive(Debug, Clone)]
+pub struct PeerFrame {
+    pub src: Board,
+    pub msg: Msg,
+}
+
+// Host-side only; size is irrelevant (see serial::Event).
 #[allow(clippy::large_enum_variant)]
 enum In {
     Ev(usize, Event),
     Closed(usize),
-    Sync {
-        pulses: u16,
-        period_ms: u16,
-        reply: mpsc::Sender<SyncResult>,
-    },
+    Send(Port, Msg),
+    Subscribe(mpsc::Sender<PeerFrame>),
 }
 
-// ---------- hub thread ----------
+// ===================== router =====================
 
 struct ConnState {
     path: String,
@@ -93,20 +112,10 @@ struct ConnState {
     open: bool,
 }
 
-struct SyncRun {
-    pulses: u16,
-    period_ms: u16,
-    cmd_id: u32,
-    deadline: Instant,
-    edges: BTreeMap<Board, Vec<u64>>,
-    reply: mpsc::Sender<SyncResult>,
-}
-
-struct Hub {
+struct LinkRouter {
     ctrl: Controller,
     conns: Vec<ConnState>,
-    sync: Option<SyncRun>,
-    next_cmd_id: u32,
+    subs: Vec<mpsc::Sender<PeerFrame>>,
     t0: Instant,
     snap: Arc<RwLock<Snapshot>>,
     events: broadcast::Sender<String>,
@@ -120,19 +129,13 @@ fn port_of(board: Board) -> Option<Port> {
     }
 }
 
-impl Hub {
+impl LinkRouter {
     fn now_ms(&self) -> u64 {
         self.t0.elapsed().as_millis() as u64
     }
 
     fn emit(&self, v: serde_json::Value) {
         let _ = self.events.send(v.to_string());
-    }
-
-    fn cmd_id(&mut self) -> u32 {
-        self.next_cmd_id = self.next_cmd_id.wrapping_add(1);
-        // High bit marks hub-originated ids, apart from the controller's own.
-        self.next_cmd_id | 0x8000_0000
     }
 
     /// Send to the conn assigned to `port`; while none is, try every
@@ -152,23 +155,12 @@ impl Hub {
         for a in actions {
             match a {
                 Action::Send(Port::Host, _) | Action::SendHello(_) | Action::SendStatus(_) => {
-                    // Addressed to the host — that is us. Nothing to forward.
+                    // Addressed to the host: that is us.
                 }
                 Action::Send(p, m) => self.send_to(p, &m),
-                Action::Pulse { pulses, period_ms } => {
-                    // No controller board: the TX peer is the trigger master.
-                    let cmd_id = self.cmd_id();
-                    if let Some(s) = &mut self.sync {
-                        s.cmd_id = cmd_id;
-                    }
-                    self.send_to(
-                        Port::Tx,
-                        &Msg::Cmd(Cmd {
-                            cmd_id,
-                            body: CmdBody::SyncTest { pulses, period_ms },
-                        }),
-                    );
-                }
+                // The controller never asks for these in hub mode: sync runs
+                // are driven by the orchestrator, straight to the peers.
+                Action::Pulse { .. } | Action::RadioPrepare { .. } | Action::RadioRun { .. } => {}
             }
         }
     }
@@ -202,142 +194,15 @@ impl Hub {
                 if let Some(p) = self.conns[i].port {
                     self.ctrl.on_peer(p, hdr.src, &m, now);
                 }
-                self.on_sync_msg(src, &m);
-                self.emit(serde_json::json!({"t": now, "port": path, "src": src, "seq": hdr.seq, "msg": m}));
+                // High-rate sync events are summarised by the orchestrator;
+                // keep them off the live log.
+                if !matches!(m, Msg::SyncEvt(_) | Msg::TriggerEvt(_)) {
+                    self.emit(serde_json::json!({"t": now, "port": path, "src": src, "seq": hdr.seq, "msg": m}));
+                }
+                let frame = PeerFrame { src, msg: m };
+                self.subs.retain(|s| s.send(frame.clone()).is_ok());
             }
         }
-    }
-
-    fn on_sync_msg(&mut self, src: Board, m: &Msg) {
-        let Some(run) = &mut self.sync else { return };
-        match m {
-            Msg::TriggerEvt(t) if matches!(src, Board::Tx | Board::Rx) => {
-                run.edges.entry(src).or_default().push(t.t0_local_us);
-            }
-            Msg::Ack(a) if src == Board::Tx && a.cmd_id == run.cmd_id && !a.ok => {
-                let msg = format!("TX rejected the sync test: {}", a.error);
-                self.finish_sync(false, msg);
-            }
-            _ => {}
-        }
-    }
-
-    fn start_sync(&mut self, pulses: u16, period_ms: u16, reply: mpsc::Sender<SyncResult>) {
-        let fail = |msg: &str| SyncResult {
-            ok: false,
-            pass: false,
-            message: msg.to_string(),
-            pulses,
-            period_ms,
-            edges: BTreeMap::new(),
-            pairs: vec![],
-            max_jitter_us: MAX_JITTER_US,
-        };
-        if self.sync.is_some() {
-            let _ = reply.send(fail("a sync test is already running"));
-            return;
-        }
-        let now = self.now_ms();
-        if !self.ctrl.tx.ready(now) {
-            let _ = reply.send(fail("TX is not connected/ready"));
-            return;
-        }
-        let actions = self.ctrl.on_host(&Msg::Cmd(Cmd {
-            cmd_id: 0,
-            body: CmdBody::SyncTest { pulses, period_ms },
-        }));
-        if let Some(Action::Send(_, Msg::Ack(a))) = actions.first() {
-            if !a.ok {
-                let _ = reply.send(fail(&a.error));
-                return;
-            }
-        }
-        let run_ms = pulses as u64 * period_ms as u64 + 1500;
-        self.sync = Some(SyncRun {
-            pulses,
-            period_ms,
-            cmd_id: 0,
-            deadline: Instant::now() + Duration::from_millis(run_ms),
-            edges: BTreeMap::new(),
-            reply,
-        });
-        self.run_actions(actions);
-        self.emit(serde_json::json!({"t": now, "sync_started": {"pulses": pulses, "period_ms": period_ms}}));
-    }
-
-    fn poll_sync(&mut self) {
-        let Some(run) = &self.sync else { return };
-        let want = run.pulses as usize;
-        let complete = [Board::Tx, Board::Rx]
-            .iter()
-            .all(|b| run.edges.get(b).is_some_and(|v| v.len() >= want));
-        if complete || Instant::now() >= run.deadline {
-            self.finish_sync(true, String::new());
-        }
-    }
-
-    fn finish_sync(&mut self, ok: bool, message: String) {
-        let Some(run) = self.sync.take() else { return };
-        let want = run.pulses as usize;
-        let mut edges = run.edges;
-        for v in edges.values_mut() {
-            v.truncate(want);
-        }
-        let report = sync::analyze(&edges, want);
-        let txrx = report
-            .pairs
-            .iter()
-            .find(|p| (p.a, p.b) == (Board::Tx, Board::Rx));
-        let (pass, message) = match (ok, txrx) {
-            (false, _) => (false, message),
-            (true, Some(p)) if p.jitter_us <= MAX_JITTER_US => (
-                true,
-                format!(
-                    "PASS: TX↔RX residual jitter {:.1} µs ≤ {MAX_JITTER_US} µs",
-                    p.jitter_us
-                ),
-            ),
-            (true, Some(p)) => (
-                false,
-                format!(
-                    "FAIL: TX↔RX residual jitter {:.1} µs > {MAX_JITTER_US} µs",
-                    p.jitter_us
-                ),
-            ),
-            (true, None) => {
-                let counts: Vec<String> = [Board::Tx, Board::Rx]
-                    .iter()
-                    .map(|b| {
-                        format!(
-                            "{} {}/{want}",
-                            b.name(),
-                            edges.get(b).map_or(0, |v| v.len())
-                        )
-                    })
-                    .collect();
-                (
-                    false,
-                    format!(
-                        "FAIL: missing edges ({}). Check jumpers TX GPIO5 → TX GPIO4 and RX GPIO4, and shared GND.",
-                        counts.join(", ")
-                    ),
-                )
-            }
-        };
-        let result = SyncResult {
-            ok,
-            pass,
-            message,
-            pulses: run.pulses,
-            period_ms: run.period_ms,
-            edges: edges.iter().map(|(b, v)| (*b, v.len())).collect(),
-            pairs: report.pairs,
-            max_jitter_us: MAX_JITTER_US,
-        };
-        eprintln!("hub: sync {}", result.message);
-        self.snap.write().unwrap().last_sync = Some(result.clone());
-        self.emit(serde_json::json!({"t": self.now_ms(), "sync": result}));
-        let _ = run.reply.send(result);
     }
 
     fn publish(&self) {
@@ -368,7 +233,7 @@ impl Hub {
                 .count();
             if n > 1 {
                 warnings.push(format!(
-                    "{n} ports claim to be {p:?} — flash one board as the other role"
+                    "{n} ports claim to be {p:?}; flash one board as the other role"
                 ));
             }
         }
@@ -386,7 +251,6 @@ impl Hub {
             .filter(|c| c.open && c.port.is_none())
             .map(|c| c.path.clone())
             .collect();
-        s.sync_running = self.sync.is_some();
         s.warnings = warnings;
     }
 
@@ -399,11 +263,8 @@ impl Hub {
                     self.conns[i].open = false;
                     eprintln!("hub: {} closed", self.conns[i].path);
                 }
-                Ok(In::Sync {
-                    pulses,
-                    period_ms,
-                    reply,
-                }) => self.start_sync(pulses, period_ms, reply),
+                Ok(In::Send(p, m)) => self.send_to(p, &m),
+                Ok(In::Subscribe(s)) => self.subs.push(s),
                 Err(mpsc::RecvTimeoutError::Timeout) => {}
                 Err(mpsc::RecvTimeoutError::Disconnected) => return,
             }
@@ -411,73 +272,366 @@ impl Hub {
                 last_tick = Instant::now();
                 let a = self.ctrl.tick(self.now_ms());
                 self.run_actions(a);
-                self.poll_sync();
                 self.publish();
             }
         }
     }
 }
 
-// ---------- HTTP ----------
+// ===================== orchestrator =====================
+
+struct HubHandle {
+    tx: mpsc::Sender<In>,
+    snap: Arc<RwLock<Snapshot>>,
+    events: broadcast::Sender<String>,
+    busy: AtomicBool,
+    next_id: AtomicU32,
+}
+
+impl HubHandle {
+    fn cmd(&self, port: Port, body: CmdBody) -> u32 {
+        // High bit marks hub-originated ids, apart from the controller's own.
+        let cmd_id = self.next_id.fetch_add(1, Ordering::Relaxed) | 0x8000_0000;
+        let _ = self.tx.send(In::Send(port, Msg::Cmd(Cmd { cmd_id, body })));
+        cmd_id
+    }
+
+    fn progress(&self, text: Option<String>) {
+        if let Some(t) = &text {
+            eprintln!("hub: sync: {t}");
+            let _ = self
+                .events
+                .send(serde_json::json!({ "sync_progress": t }).to_string());
+        }
+        self.snap.write().unwrap().sync_progress = text;
+    }
+}
+
+fn method_name(m: SyncMethod) -> &'static str {
+    match m {
+        SyncMethod::Wired => "Wired trigger",
+        SyncMethod::WifiTsf => "Wi-Fi TSF",
+        SyncMethod::WifiFrame => "Wi-Fi sync frames",
+        SyncMethod::Ble => "BLE advertising",
+    }
+}
+
+fn expected(m: SyncMethod, radio_ts: bool) -> &'static str {
+    match m {
+        SyncMethod::Wired => "1–5 µs",
+        SyncMethod::WifiTsf => "few–20 µs",
+        SyncMethod::WifiFrame if radio_ts => "10–100 µs",
+        SyncMethod::WifiFrame => "20–200 µs",
+        SyncMethod::Ble => "100s µs – ms",
+    }
+}
+
+/// Wait for the Ack to `cmd_id` from `from`.
+fn wait_ack(
+    rx: &mpsc::Receiver<PeerFrame>,
+    from: Board,
+    cmd_id: u32,
+    timeout: Duration,
+) -> Result<()> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        let Some(left) = deadline.checked_duration_since(Instant::now()) else {
+            bail!(
+                "no reply from {} within {} s",
+                from.name(),
+                timeout.as_secs()
+            );
+        };
+        match rx.recv_timeout(left) {
+            Ok(PeerFrame {
+                src,
+                msg: Msg::Ack(a),
+            }) if src == from && a.cmd_id == cmd_id => {
+                return if a.ok { Ok(()) } else { bail!("{}", a.error) };
+            }
+            Ok(_) => {}
+            Err(_) => bail!(
+                "no reply from {} within {} s",
+                from.name(),
+                timeout.as_secs()
+            ),
+        }
+    }
+}
+
+fn failed(m: SyncMethod, requested: u16, message: String) -> MethodResult {
+    MethodResult {
+        method: m,
+        variant: method_name(m).to_string(),
+        ok: false,
+        message,
+        requested,
+        matched: 0,
+        pair: None,
+        expected: expected(m, false),
+        pass: (m == SyncMethod::Wired).then_some(false),
+    }
+}
+
+fn run_method(h: &HubHandle, m: SyncMethod, events: u16, period_ms: u16) -> Vec<MethodResult> {
+    let (stx, srx) = mpsc::channel();
+    let _ = h.tx.send(In::Subscribe(stx));
+    let name = method_name(m);
+
+    // 1. Prepare radios: TX first (RX joins TX's access point).
+    if m != SyncMethod::Wired {
+        for b in [Board::Tx, Board::Rx] {
+            h.progress(Some(format!("{name}: preparing {} radio…", b.name())));
+            let id = h.cmd(port_of(b).unwrap(), CmdBody::SyncPrepare { method: m });
+            if let Err(e) = wait_ack(&srx, b, id, Duration::from_secs(25)) {
+                return vec![failed(m, events, format!("{} radio: {e:#}", b.name()))];
+            }
+        }
+    }
+
+    // 2. Run: RX first so it is already listening when TX starts sending.
+    h.progress(Some(format!("{name}: running {events} × {period_ms} ms…")));
+    while srx.try_recv().is_ok() {}
+    let order: &[Board] = if m == SyncMethod::Wired {
+        &[Board::Tx]
+    } else {
+        &[Board::Rx, Board::Tx]
+    };
+    for b in order {
+        let body = if m == SyncMethod::Wired {
+            CmdBody::SyncTest {
+                pulses: events,
+                period_ms,
+            }
+        } else {
+            CmdBody::SyncRun {
+                method: m,
+                events,
+                period_ms,
+            }
+        };
+        let id = h.cmd(port_of(*b).unwrap(), body);
+        if let Err(e) = wait_ack(&srx, *b, id, Duration::from_secs(3)) {
+            return vec![failed(
+                m,
+                events,
+                format!("{} rejected the run: {e:#}", b.name()),
+            )];
+        }
+    }
+
+    // 3. Collect. Wired edges arrive in order; wireless events carry k.
+    let mut keyed: BTreeMap<Board, BTreeMap<u32, u64>> = BTreeMap::new();
+    let mut phy: BTreeMap<u32, u64> = BTreeMap::new();
+    let mut wired_n: BTreeMap<Board, u32> = BTreeMap::new();
+    let extra: u64 = if m == SyncMethod::WifiTsf { 3 } else { 0 };
+    let deadline =
+        Instant::now() + Duration::from_millis((events as u64 + extra) * period_ms as u64 + 2500);
+    let want = events as usize + extra as usize;
+    while let Some(left) = deadline.checked_duration_since(Instant::now()) {
+        let Ok(PeerFrame { src, msg }) = srx.recv_timeout(left) else {
+            break;
+        };
+        if !matches!(src, Board::Tx | Board::Rx) {
+            continue;
+        }
+        match msg {
+            Msg::TriggerEvt(t) if m == SyncMethod::Wired => {
+                let n = wired_n.entry(src).or_default();
+                keyed.entry(src).or_default().insert(*n, t.t0_local_us);
+                *n += 1;
+            }
+            Msg::SyncEvt(e) if e.method == m => {
+                keyed.entry(src).or_default().insert(e.k, e.t_us);
+                if let (Board::Rx, Some(p)) = (src, e.phy_us) {
+                    phy.insert(e.k, p as u64);
+                }
+            }
+            _ => {}
+        }
+        // Wired/TSF: both boards report every event; stop as soon as done.
+        if matches!(m, SyncMethod::Wired | SyncMethod::WifiTsf)
+            && [Board::Tx, Board::Rx]
+                .iter()
+                .all(|b| keyed.get(b).is_some_and(|v| v.len() >= want))
+        {
+            break;
+        }
+    }
+
+    // 4. Analyze.
+    let empty = BTreeMap::new();
+    let ktx = keyed.get(&Board::Tx).unwrap_or(&empty);
+    let krx = keyed.get(&Board::Rx).unwrap_or(&empty);
+    let mut variants = vec![(name.to_string(), false, krx.clone())];
+    if m == SyncMethod::WifiFrame && !phy.is_empty() {
+        variants[0].0 = format!("{name} (callback time)");
+        variants.push((format!("{name} (radio timestamp)"), true, phy));
+    }
+    variants
+        .into_iter()
+        .map(|(variant, radio_ts, rx_series)| {
+            let pair = sync::analyze_keyed(Board::Tx, ktx, Board::Rx, &rx_series);
+            let matched = pair.as_ref().map_or(0, |p| p.edges);
+            let (ok, pass, message) = match &pair {
+                None if m == SyncMethod::Wired => (
+                    false,
+                    Some(false),
+                    format!(
+                        "no edges (TX {}, RX {}): check jumpers TX GPIO5 → TX GPIO4 and RX GPIO4, and shared GND",
+                        ktx.len(),
+                        krx.len()
+                    ),
+                ),
+                None => (
+                    false,
+                    None,
+                    format!(
+                        "too few matched events (TX {}, RX {})",
+                        ktx.len(),
+                        rx_series.len()
+                    ),
+                ),
+                Some(p) if m == SyncMethod::Wired => {
+                    let pass = p.jitter_us <= WIRED_MAX_JITTER_US;
+                    (
+                        true,
+                        Some(pass),
+                        format!(
+                            "{}: residual jitter {:.1} µs {} {WIRED_MAX_JITTER_US} µs",
+                            if pass { "PASS" } else { "FAIL" },
+                            p.jitter_us,
+                            if pass { "≤" } else { ">" }
+                        ),
+                    )
+                }
+                Some(p) => (
+                    true,
+                    None,
+                    format!(
+                        "max {:.1} µs, rms {:.1} µs over {} events",
+                        p.jitter_us, p.rms_us, p.edges
+                    ),
+                ),
+            };
+            MethodResult {
+                method: m,
+                variant,
+                ok,
+                message,
+                requested: events,
+                matched,
+                pair,
+                expected: expected(m, radio_ts),
+                pass,
+            }
+        })
+        .collect()
+}
+
+fn run_sync(h: &HubHandle, methods: &[SyncMethod], events: u16, period_ms: u16) -> SyncReport {
+    let mut results = Vec::new();
+    for &m in methods {
+        results.extend(run_method(h, m, events, period_ms));
+        // Publish partial results so the dashboard fills in as it goes.
+        let partial = SyncReport {
+            events,
+            period_ms,
+            results: results.clone(),
+        };
+        h.snap.write().unwrap().last_sync = Some(partial.clone());
+        let _ = h
+            .events
+            .send(serde_json::json!({ "sync": partial }).to_string());
+    }
+    h.progress(None);
+    SyncReport {
+        events,
+        period_ms,
+        results,
+    }
+}
+
+// ===================== HTTP =====================
 
 #[derive(Clone)]
 struct AppState {
-    snap: Arc<RwLock<Snapshot>>,
-    events: broadcast::Sender<String>,
-    hub: mpsc::Sender<In>,
+    hub: Arc<HubHandle>,
 }
 
 #[derive(Deserialize)]
 struct SyncReq {
-    #[serde(default = "default_pulses")]
-    pulses: u16,
+    /// "all", "wired", "wifi_tsf", "wifi_frame" or "ble".
+    #[serde(default = "default_method")]
+    method: String,
+    #[serde(default = "default_events")]
+    events: u16,
     #[serde(default = "default_period")]
     period_ms: u16,
 }
-fn default_pulses() -> u16 {
+fn default_method() -> String {
+    "all".into()
+}
+fn default_events() -> u16 {
     20
 }
 fn default_period() -> u16 {
     100
 }
 
+const ALL: [SyncMethod; 4] = [
+    SyncMethod::Wired,
+    SyncMethod::WifiTsf,
+    SyncMethod::WifiFrame,
+    SyncMethod::Ble,
+];
+
+fn parse_methods(s: &str) -> Option<Vec<SyncMethod>> {
+    Some(match s {
+        "all" => ALL.to_vec(),
+        "wired" => vec![SyncMethod::Wired],
+        "wifi_tsf" => vec![SyncMethod::WifiTsf],
+        "wifi_frame" => vec![SyncMethod::WifiFrame],
+        "ble" => vec![SyncMethod::Ble],
+        _ => return None,
+    })
+}
+
 async fn api_status(State(st): State<AppState>) -> Json<Snapshot> {
-    Json(st.snap.read().unwrap().clone())
+    let mut s = st.hub.snap.read().unwrap().clone();
+    s.sync_running = st.hub.busy.load(Ordering::Relaxed);
+    Json(s)
 }
 
 async fn api_events(
     State(st): State<AppState>,
 ) -> Sse<impl tokio_stream::Stream<Item = Result<SseEvent, Infallible>>> {
-    let stream = BroadcastStream::new(st.events.subscribe())
+    let stream = BroadcastStream::new(st.hub.events.subscribe())
         .filter_map(|r| r.ok())
         .map(|s| Ok(SseEvent::default().data(s)));
     Sse::new(stream).keep_alive(KeepAlive::default())
 }
 
 async fn api_sync(State(st): State<AppState>, Json(req): Json<SyncReq>) -> Response {
-    let (tx, rx) = mpsc::channel();
-    let wait = Duration::from_millis(req.pulses as u64 * req.period_ms as u64 + 5000);
-    if st
-        .hub
-        .send(In::Sync {
-            pulses: req.pulses,
-            period_ms: req.period_ms,
-            reply: tx,
-        })
-        .is_err()
-    {
-        return (StatusCode::SERVICE_UNAVAILABLE, "hub stopped").into_response();
+    let Some(methods) = parse_methods(&req.method) else {
+        return (StatusCode::BAD_REQUEST, "unknown method").into_response();
+    };
+    if let Err(e) = lab_core::ctrl::validate_sync(req.events, req.period_ms) {
+        return (StatusCode::BAD_REQUEST, e).into_response();
     }
-    match tokio::task::spawn_blocking(move || rx.recv_timeout(wait)).await {
-        Ok(Ok(r)) => {
-            let code = if r.ok {
-                StatusCode::OK
-            } else {
-                StatusCode::CONFLICT
-            };
-            (code, Json(r)).into_response()
-        }
-        _ => (StatusCode::GATEWAY_TIMEOUT, "sync test did not finish").into_response(),
+    if st.hub.busy.swap(true, Ordering::AcqRel) {
+        return (StatusCode::CONFLICT, "a sync run is already in progress").into_response();
+    }
+    let hub = Arc::clone(&st.hub);
+    let r = tokio::task::spawn_blocking(move || {
+        let r = run_sync(&hub, &methods, req.events, req.period_ms);
+        hub.busy.store(false, Ordering::Release);
+        r
+    })
+    .await;
+    match r {
+        Ok(report) => Json(report).into_response(),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
     }
 }
 
@@ -516,23 +670,26 @@ pub fn run(ports: Vec<String>, listen: SocketAddr) -> Result<()> {
 
     let snap = Arc::new(RwLock::new(Snapshot::default()));
     let (events, _) = broadcast::channel::<String>(1024);
-    let hub = Hub {
+    let router = LinkRouter {
         ctrl: Controller::new(),
         conns,
-        sync: None,
-        next_cmd_id: 0,
+        subs: Vec::new(),
         t0: Instant::now(),
         snap: Arc::clone(&snap),
         events: events.clone(),
     };
     thread::Builder::new()
         .name("hub".into())
-        .spawn(move || hub.run(hub_rx))?;
+        .spawn(move || router.run(hub_rx))?;
 
     let state = AppState {
-        snap,
-        events,
-        hub: hub_tx,
+        hub: Arc::new(HubHandle {
+            tx: hub_tx,
+            snap,
+            events,
+            busy: AtomicBool::new(false),
+            next_id: AtomicU32::new(1),
+        }),
     };
     let app = Router::new()
         .route("/", get(|| async { Html(DASHBOARD) }))

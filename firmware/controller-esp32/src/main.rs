@@ -67,6 +67,11 @@ impl Links {
                     );
                     self.port(p).send(&Msg::Status(s));
                 }
+                // Wireless sync runs are driven by the hub straight to the
+                // S3 boards; the controller board has no part in them yet.
+                Action::RadioPrepare { .. } | Action::RadioRun { .. } => {
+                    log::warn!("radio action on controller ignored");
+                }
                 Action::Pulse { pulses, period_ms } => {
                     if self.pulse.try_send((pulses, period_ms)).is_err() {
                         log::warn!("sync test already running; request dropped");
